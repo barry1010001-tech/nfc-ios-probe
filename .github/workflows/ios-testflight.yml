@@ -35,7 +35,10 @@ env:
 
 jobs:
   testflight:
-    runs-on: macos-26
+    # Intel 4-core/14GB runner: free for public repos, avoids the arm64 (3-core M1)
+    # capacity queue that cancelled the first run ("job was not acquired by Runner").
+    # Xcode on this image still supports -allowProvisioningUpdates / -exportArchive upload.
+    runs-on: macos-26-intel
     timeout-minutes: 35
     env:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
