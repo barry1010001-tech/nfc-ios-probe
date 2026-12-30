@@ -1,0 +1,157 @@
+name: iOS TestFlight
+
+# 手动触发：Actions → iOS TestFlight → Run workflow
+# 也可以推 tag 触发：git tag v1.0.1 && git push origin v1.0.1
+#
+# 需要的仓库 Secrets（Settings → Secrets and variables → Actions）：
+#   APPLE_TEAM_ID    10 位 Team ID（developer.apple.com → Membership details）
+#   ASC_KEY_ID       App Store Connect API Key 的 Key ID
+#   ASC_ISSUER_ID    App Store Connect API Key 的 Issuer ID (UUID)
+#   ASC_PRIVATE_KEY  AuthKey_<KEY_ID>.p8 文件全文（含 -----BEGIN PRIVATE KEY----- 两行）
+#
+# 说明：
+# - 用 Xcode 自动签名 + 云端签名（-allowProvisioningUpdates + API Key），
+#   所以 API Key 角色必须是 Admin（App Manager 会报 Cloud signing permission error）。
+# - 构建号用 github.run_number，避免重复 build number 被 Apple 拒绝（ITMS-90189）。
+# - 先跑 archive 并校验签名里的 TAG entitlement，再 exportArchive 直传 TestFlight。
+
+"on":
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PROJECT: CoreNfcProbe.xcodeproj
+  SCHEME: CoreNfcProbe
+  MARKETING_VERSION: "1.0"
+
+jobs:
+  testflight:
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain / pick newest Xcode
+        run: |
+          sw_vers
+          ls -d /Applications/Xcode*.app || true
+          NEWEST="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)"
+          if [ -n "$NEWEST" ]; then sudo xcode-select -s "$NEWEST"; fi
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Check required secrets
+        run: |
+          missing=0
+          for n in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY; do
+            if [ -z "${!n}" ]; then
+              echo "::error::缺少 secret: $n"
+              missing=1
+            fi
+          done
+          if [ "$missing" != "0" ]; then exit 1; fi
+          echo "Team ID 长度: ${#APPLE_TEAM_ID}; API Key ID 长度: ${#ASC_KEY_ID}"
+
+      - name: Prepare App Store Connect API key
+        run: |
+          KEY_DIR="$RUNNER_TEMP/private_keys"
+          mkdir -p "$KEY_DIR"
+          # 兼容把换行写成字面量 \n 的粘贴方式
+          printf '%s' "$ASC_PRIVATE_KEY" | sed 's/\\n/\n/g' > "$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          chmod 600 "$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          head -1 "$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8" | grep -q 'BEGIN PRIVATE KEY' \
+            || { echo "::error::ASC_PRIVATE_KEY 不是有效的 .p8 私钥内容"; exit 1; }
+          echo "ASC_KEY_PATH=$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8" >> "$GITHUB_ENV"
+
+      - name: Archive (automatic cloud signing)
+        run: |
+          set -o pipefail
+          BUILD_NUMBER="${{ github.run_number }}"
+          echo "archive $SCHEME $MARKETING_VERSION ($BUILD_NUMBER)"
+          xcodebuild archive \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/$SCHEME.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            2>&1 | tee archive.log
+
+      - name: Verify signature / TAG entitlement / Info.plist
+        run: |
+          APP="$RUNNER_TEMP/$SCHEME.xcarchive/Products/Applications/$SCHEME.app"
+          test -d "$APP" || { echo "::error::archive 里找不到 $APP"; exit 1; }
+          codesign -dv --verbose=2 "$APP" 2>&1 || true
+          codesign -d --entitlements :- "$APP" 2>/dev/null | tee entitlements-out.plist
+          grep -q '<string>TAG</string>' entitlements-out.plist \
+            || { echo "::error::签名里没有 TAG entitlement：请确认 App ID 已启用 Near Field Communication Tag Reading"; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print :NFCReaderUsageDescription' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          echo "ITSAppUsesNonExemptEncryption: $(/usr/libexec/PlistBuddy -c 'Print :ITSAppUsesNonExemptEncryption' "$APP/Info.plist" 2>/dev/null || echo '(缺省，上传后 ASC 会问一次出口合规问卷)')"
+
+      - name: Export & upload to TestFlight
+        run: |
+          set -o pipefail
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+            <key>uploadSymbols</key><true/>
+            <key>stripSwiftSymbols</key><true/>
+            <key>testFlightInternalTestingOnly</key><true/>
+          </dict>
+          </plist>
+          EOF
+          mkdir -p "$RUNNER_TEMP/export"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/$SCHEME.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            2>&1 | tee export.log
+          echo "已上传到 App Store Connect（App Store Connect → TestFlight 里等待处理完成）"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-logs-${{ github.run_number }}
+          path: |
+            archive.log
+            export.log
+            entitlements-out.plist
+          if-no-files-found: ignore
+          retention-days: 7
