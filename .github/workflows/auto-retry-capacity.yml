@@ -1,0 +1,53 @@
+name: Retry capacity cancels
+
+# GitHub 侧 macOS runner 分配故障：job 排队 15 min 后以
+# "The job was not acquired by Runner of type hosted" 取消，0 个 step 执行。
+# 只对「一个 step 都没跑」的运行自动重跑（最多 3 次），
+# 真正的编译/签名失败（steps>0）绝不重跑，避免掩盖问题或无限循环。
+
+"on":
+  workflow_dispatch:
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_run:
+    workflows: ["iOS TestFlight"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: retry-capacity
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Rerun latest never-acquired iOS TestFlight run
+        run: |
+          set -euo pipefail
+          now=$(date -u +%s)
+          runs=$(gh api "repos/$REPO/actions/runs?per_page=10" \
+            --jq '.workflow_runs[] | select(.name=="iOS TestFlight") | [.id,.conclusion,.run_attempt,.created_at] | @tsv')
+          while IFS=$'\t' read -r id concl attempt created; do
+            [ -n "$id" ] || continue
+            [ "$concl" = "failure" ] || continue
+            [ "$attempt" -lt 4 ] || continue
+            ts=$(date -u -d "$created" +%s)
+            [ $((now - ts)) -lt 10800 ] || continue
+            # job 的 steps 数为 0 且结论为 cancelled/failure => 从未拿到 runner
+            bad=$(gh api "repos/$REPO/actions/runs/$id/jobs" \
+              --jq '[.jobs[] | select((.steps|length) > 0)] | length')
+            [ "$bad" = "0" ] || continue
+            echo "Rerunning run $id (attempt $attempt): never acquired a hosted runner"
+            gh api -X POST "repos/$REPO/actions/runs/$id/rerun" >/dev/null
+            echo "Rerun requested."
+            exit 0
+          done <<< "$runs"
+          echo "No eligible run to rerun (real failures are left alone)."
